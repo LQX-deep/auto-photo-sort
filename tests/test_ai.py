@@ -23,6 +23,7 @@ import tkinter.font as tkfont
 from tkinter import messagebox
 
 from PIL import Image
+from requests.exceptions import ConnectionError as NetDown
 
 import AI
 from stubs import StubClient, make_image
@@ -968,6 +969,107 @@ def main():
               events[:1])
         check("试够了才放弃，不是问一次就撤", app.client.tries == 4, app.client.tries)
         check("停下来的照片留在原地", os.path.exists(q18b))
+        root.destroy()
+
+        # 26. 停止 / 监控 / 误删：线程收尾和「唯一一份照片」的安全
+        cat = {"result": [{"keyword": "猫", "score": 0.9}]}
+
+        def fresh(name, count, client=None):
+            root, app = real_app(cat, tmp, name)
+            app.watch_dir = os.path.join(tmp, "watch_" + name)
+            os.makedirs(app.watch_dir)
+            for i in range(count):
+                make_image(os.path.join(app.watch_dir, f"p{i}.jpg"), size=(200 + i, 100))
+            app.sub_var.set(False)
+            app.monitor_var.set(False)
+            app.POLL_SECONDS = 0.1
+            app.client = client or app.client
+            return root, app
+
+        def pump(root, until, seconds=8):
+            end = time.time() + seconds
+            while time.time() < end and not until():
+                root.update()
+                time.sleep(0.02)
+            return until()
+
+        def threads(target):
+            return sum(getattr(getattr(t, "_target", None), "__name__", "") == target
+                       for t in threading.enumerate())
+
+        root, app = fresh("r26a", 16, SlowClient())
+        for name in os.listdir(app.watch_dir):      # 竖图才慢，留出按停止的时间
+            make_image(os.path.join(app.watch_dir, name), size=(100, 200))
+        app.start_job()
+        pump(root, lambda: False, 0.2)
+        app.stop_everything()
+        check("停止后收尾没完，开始键先不放开",
+              app.job_running and str(app.btn_start["state"]) == tk.DISABLED)
+        app.start_job()
+        check("这时再点开始也不会多出一条线程", threads("job_loop") == 1, threads("job_loop"))
+        check("收尾完了开始键恢复", pump(root, lambda: not app.job_running)
+              and str(app.btn_start["state"]) == tk.NORMAL)
+        check("停止没有造成失败，剩下的还在原地",
+              app.fail_count == 0 and app.new_count + len(os.listdir(app.watch_dir)) == 16,
+              (app.new_count, app.fail_count))
+        root.destroy()
+
+        root, app = fresh("r26b", 4, StubClient({"error_code": 17, "error_msg": "daily"}))
+        AI.messagebox = type("Box", (), {"showwarning": staticmethod(lambda *a: None),
+                                         "showinfo": staticmethod(lambda *a: None)})
+        app.start_job()
+        wait_job(app, root)
+        text = app.log_area.get("1.0", tk.END)
+        check("额度用完时日志不说「整理完成」", "整理完成" not in text and "中途停下" in text)
+        root.destroy()
+
+        root, app = fresh("r26c", 20, StubClient(NetDown("offline")))
+        app.start_job()
+        wait_job(app, root)
+        check("断网连着失败几张就停，不把整批挨个试完", len(app.client.calls) < 20,
+              len(app.client.calls))
+        check("断网时照片都在原地", len(os.listdir(app.watch_dir)) == 20)
+        AI.messagebox = messagebox
+        root.destroy()
+
+        root, app = fresh("r26d", 4, SlowClient())
+        make_image(os.path.join(app.watch_dir, "p0.jpg"), size=(100, 200))
+        app.monitor_var.set(True)
+        app.start_job()
+        late = os.path.join(app.watch_dir, "late.jpg")
+        make_image(late, size=(300, 100))
+        check("整理期间新存的由监控接手", pump(root, lambda: not os.path.exists(late)))
+        make_image(late, size=(310, 100))
+        check("同名的第二张也会收", pump(root, lambda: not os.path.exists(late)))
+        whole = os.path.join(tmp, "whole26.jpg")
+        big_photo(whole, 300)
+        with open(whole, "rb") as f:
+            data = f.read()
+        half = os.path.join(app.watch_dir, "half.jpg")
+        step = len(data) // 20 + 1
+        with open(half, "wb") as f:
+            for i in range(0, len(data), step):
+                f.write(data[i:i + step])
+                f.flush()
+                pump(root, lambda: False, 0.05)
+            check("还在写的文件先不碰", os.path.exists(half))
+        check("写完了再收", pump(root, lambda: not os.path.exists(half)))
+        app.stop_everything()
+        check("监控停止后线程真的退了",
+              pump(root, lambda: threads("monitor_loop") == 0
+                   and str(app.btn_start["state"]) == tk.NORMAL))
+
+        kept = repo_files(app)[0]
+        app.repo_index = None
+        app.already_in_repo(kept)
+        check("指到仓库里那一份自己时绝不删", os.path.exists(kept), kept)
+        root.destroy()
+
+        root, app = fresh("r26e", 0)
+        wide = os.path.join(app.watch_dir, "wide.jpg")
+        make_image(wide, size=(9000, 1200))
+        with Image.open(io.BytesIO(app.read_for_api(wide))) as img:
+            check("字节不大但太宽的图也会缩", max(img.size) <= app.SEND_MAX_SIDE, img.size)
         root.destroy()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
