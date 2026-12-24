@@ -16,16 +16,25 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from aip import AipImageClassify
 from PIL import Image
+from requests.exceptions import RequestException
 
 # 接口错误码 -> 给非技术用户看的一句话。没列出来的码只报原始信息。
 API_HELP = {
-    "4": "key.txt 里的密钥不对或已经失效，请换成有效的 app_id / api_key / secret_key。",
-    "6": "授权已经过期，请到百度智能云控制台重新获取。",
-    "14": "身份令牌无效，请检查 key.txt 的三行是不是同一个应用的。",
+    "4": "百度那边暂时忙不过来（集群超限额），和密钥无关，过几分钟再点「开始整理」。",
+    "6": "这个应用没有开通图像识别的权限，请到百度智能云控制台编辑应用，勾选对应接口。",
+    "14": "密钥没通过验证，请检查 key.txt 的三行对不对、是不是同一个应用的。",
     "17": "今天的接口免费次数用完了，明天再用，或者在控制台领取更多额度。",
     "18": "请求太快了，稍等几秒再点「开始整理」。",
-    "19": "今天的接口额度用完了，明天再试。",
+    "19": "接口的总额度用完了，请到百度智能云控制台查看或领取更多额度。",
+    "110": "身份令牌无效，请检查 key.txt 的三行是不是同一个应用的。",
+    "111": "身份令牌过期了，重新打开程序再试一次。",
 }
+NETWORK_HELP = "连不上百度的识别接口，请检查网络。没整理的照片都还在原地，网好了再点「开始整理」。"
+
+
+def is_network_error(e):
+    """连不上网有两种样子：SDK 把超时包成错误码 SDK108，其余（断网、DNS）直接抛 requests 异常。"""
+    return isinstance(e, RequestException) or (isinstance(e, ApiError) and e.code == "SDK108")
 
 
 class ApiError(RuntimeError):
@@ -95,12 +104,16 @@ class AutoMonitorApp:
     # 相机原图动辄十几 MB（实测一个相册中位 13.9 MB），不压小就一张都发不出去。
     SEND_MAX_BYTES = 2_900_000
     SEND_MAX_SIDE = 1024                 # 识图看的是画面内容，长边 1024 足够归类
+    # 除了字节数，接口还限长边。官方两页文档口径不一（接口页 8192、错误码页 4096），取严的那个
+    API_MAX_SIDE = 4096
 
     # 问接口要在网上等一秒多，一张一张问的话 400 张就是十几分钟全花在等回音上。
     # 三路一起问，落盘仍按原来的顺序，速度差不多快三倍。
     API_WORKERS = 3
     QPS_CODE = "18"                      # 只是问得太快，退几秒重试，不该停整批
     RETRY_WAITS = (1.0, 2.5, 6.0)        # 三路并发容易撞上限，重试之间错开
+    NETWORK_FAIL_LIMIT = 3               # 连着这么多张都连不上网，就别把剩下的挨个试一遍了
+    POLL_SECONDS = 3                     # 监控时隔多久看一次文件夹
 
     def __init__(self, root):
         self.root = root
@@ -260,6 +273,7 @@ class AutoMonitorApp:
         # 仓库固定在桌面，扫描时必须排除它，否则会把刚分好的文件再当新文件处理一遍
         self.repo_name = self.REPO_NAME
         self.processed_files = set()
+        self.monitor_wake = threading.Event()   # 点了停止就叫醒监控线程，不用等满一轮
         self.new_count = self.dup_count = self.fail_count = self.review_count = 0
         self.shrunk_count = 0
         self.repo_index = None
@@ -601,7 +615,8 @@ class AutoMonitorApp:
     def report_progress(self, done, total):
         self.progress.config(maximum=max(total, 1), value=done)
         self.progress_label.config(text=f"已处理 {done} / {total}")
-        self.paint_status(f"状态：正在整理（{done}/{total}）", "run")
+        if not self.stop_requested:     # 收尾那几张的进度别把「正在停止」盖掉
+            self.paint_status(f"状态：正在整理（{done}/{total}）", "run")
 
     def set_running_ui(self, running):
         for btn in (self.btn_start, self.btn_desktop, self.btn_choose):
@@ -669,13 +684,21 @@ class AutoMonitorApp:
                 and os.path.isfile(path) and not self.inside_repo(path))
 
     def inside_repo(self, path):
-        target = os.path.normcase(os.path.abspath(path))
-        repo = os.path.normcase(os.path.abspath(self.target_dir))
+        # 用 realpath：经快捷链接、映射盘符绕进仓库的也要认出来
+        target = os.path.normcase(os.path.realpath(path))
+        repo = os.path.normcase(os.path.realpath(self.target_dir))
         return target == repo or target.startswith(repo + os.sep)
 
+    def list_names(self):
+        try:
+            return set(os.listdir(self.watch_dir))
+        except OSError:
+            return set()
+
     def start_job(self, source="folder"):
-        if self.job_running:
+        if self.job_running or self.monitoring:
             return
+        self.names_before_job = self.list_names()    # 要赶在 collect_files 之前，中间才没有空当
         files = self.collect_files(source)
         base = self.desktop_dir() if source == "desktop" else self.watch_dir
         keep_monitoring = self.monitor_var.get()
@@ -687,6 +710,8 @@ class AutoMonitorApp:
             return
         self.job_running = True
         self.stop_requested = False
+        # 接着监控时以「开工前就在的」为准：整理那几分钟里新存进来的，监控要接手
+        self.processed_files = self.names_before_job
         self.new_count = self.dup_count = self.fail_count = self.review_count = 0
         self.shrunk_count = 0
         self.repo_index = None      # 仓库她可能自己动过，每轮重新数一遍
@@ -706,10 +731,11 @@ class AutoMonitorApp:
             self.repo_index = self.build_repo_index()
         left = deque()          # (路径, 未来的结果)，按提交顺序排好，落盘也按这个顺序
         done = 0
+        offline = 0             # 连着几张都连不上网
 
         def settle(path, future):
             """收一张问完的照片：搬进仓库、记一笔进度。返回 False 表示整批都该停了。"""
-            nonlocal done
+            nonlocal done, offline
             done += 1
             try:
                 plan = future.result()
@@ -717,6 +743,7 @@ class AutoMonitorApp:
                     self.process_file(path)      # 仓库里已有这张，收尾一次接口都不发
                 else:
                     self.commit(path, *plan)
+                offline = 0
             except Exception as e:
                 if isinstance(e, ApiError) and e.fatal:
                     # 配额用完 / 密钥失效，继续跑下去只会同一件事报几百次错
@@ -725,6 +752,10 @@ class AutoMonitorApp:
                 # 剩下的一律只算这一张的账：文件坏了、或者接口就是不肯看这一张
                 self.fail_count += 1
                 self.log(f"⚠️ {os.path.basename(path)} 没能整理：{e}")
+                offline = offline + 1 if is_network_error(e) else 0
+                if offline >= self.NETWORK_FAIL_LIMIT:
+                    self._ui_queue.put(("fatal", f"连着 {offline} 张都连不上接口", NETWORK_HELP))
+                    return False
             self._ui_queue.put(("progress", done, total))
             return True
 
@@ -768,7 +799,7 @@ class AutoMonitorApp:
     def finish_job(self, keep_monitoring, ok=True):
         self.job_running = False
         self.set_running_ui(False)
-        if keep_monitoring:
+        if keep_monitoring and not self.stop_requested:
             self.start_monitoring()
         elif ok:
             stopped = self.stop_requested
@@ -782,7 +813,9 @@ class AutoMonitorApp:
                          f"把这个文件发给我就能照着补词表，不用重跑。")
 
     def handle_fatal(self, message, help_text):
-        self.finish_job(False)
+        self.monitoring = False
+        self.finish_job(False, ok=False)
+        self.log(f"⚠️ 中途停下了（{message}）：{self.job_summary()}。没整理的都还在原地。")
         self.paint_status("状态：已停止（接口返回错误）", "error")
         messagebox.showwarning("接口出错了", message if not help_text else f"{message}\n\n{help_text}")
 
@@ -792,8 +825,8 @@ class AutoMonitorApp:
         if not os.path.isdir(self.watch_dir):
             self.log(f"监控没能启动：{self.watch_dir} 不存在")
             return
-        self.processed_files = set(os.listdir(self.watch_dir))
         self.monitoring = True
+        self.monitor_wake.clear()
         self.stop_requested = False
         self.set_running_ui(True)
         self.paint_status("状态：正在监控这个文件夹，新存进来的会自动归类", "ok")
@@ -807,9 +840,15 @@ class AutoMonitorApp:
         self.paint_status("状态：监控已停止", "idle")
 
     def stop_everything(self):
+        """只负责打招呼，「开始」要等后台线程真的收完尾（job_done / monitor_off）才放开。
+        立刻放开的话，她马上再点一次开始，就会有两条线程同时搬同一批照片。"""
+        if not (self.job_running or self.monitoring):
+            return
         self.stop_requested = True
         self.monitoring = False
-        self.monitor_stopped()
+        self.monitor_wake.set()
+        self.btn_stop.config(state=tk.DISABLED, bg=GREY_BTN, fg="#64748B")
+        self.paint_status("状态：正在停止，等手上这几张收尾…", "warn")
 
     def on_close(self):
         """跑着的时候直接点 X，进程立刻就没了，她下次打开完全不知道这轮断在哪儿。"""
@@ -829,23 +868,31 @@ class AutoMonitorApp:
         self.root.destroy()
 
     def monitor_loop(self):
-        while self.monitoring:
-            time.sleep(3)
+        waiting = {}            # 名字 -> 上一轮看到的 (大小, 修改时间)
+        while True:
+            self.monitor_wake.wait(self.POLL_SECONDS)
             if not self.monitoring:
                 break
             try:
                 current_files = set(os.listdir(self.watch_dir))
             except OSError as e:
                 self.log(f"监控目录读不到了：{e}")
-                self._ui_queue.put(("monitor_off",))
                 break
+            # 已经搬走的名字要忘掉，不然下次再存一张同名的就永远没人理
+            self.processed_files &= current_files
             for name in sorted(current_files - self.processed_files):
                 if not self.monitoring:
                     break
-                self.processed_files.add(name)
                 path = os.path.join(self.watch_dir, name)
                 if not self.is_candidate(name, path):
+                    self.processed_files.add(name)
                     continue
+                stamp = self.file_stamp(path)
+                if stamp is None or waiting.get(name) != stamp:
+                    waiting[name] = stamp        # 还在写（下载、拷贝到一半），下一轮再看
+                    continue
+                waiting.pop(name)
+                self.processed_files.add(name)
                 self.log(f"发现新文件：{name}")
                 try:
                     self.process_file(path)
@@ -855,6 +902,19 @@ class AutoMonitorApp:
                         return
                     self.fail_count += 1
                     self.log(f"⚠️ {name} 没能整理：{e}")
+                if not os.path.exists(path):
+                    self.processed_files.discard(name)   # 搬走了，同名的下一张算新文件
+        self._ui_queue.put(("monitor_off",))
+
+    @staticmethod
+    def file_stamp(path):
+        """(大小, 修改时间)，连着两轮一样才算存完了。空文件、被别的程序锁着的都返回 None。"""
+        try:
+            with open(path, "rb"):
+                st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_size, st.st_mtime_ns) if st.st_size else None
 
     def file_year_month(self, file_path):
         """拍摄时间优先取 EXIF，拿不到就用文件修改时间；月份一定补零。"""
@@ -904,11 +964,19 @@ class AutoMonitorApp:
         相机原图十几 MB，base64 一编码就超了 4 MB 上限，接口一张都不收。"""
         with open(path, "rb") as f:
             data = f.read()
-        if len(data) <= self.SEND_MAX_BYTES:
+        if len(data) <= self.SEND_MAX_BYTES and not self.too_wide(data):
             return data
         with self._state_lock:          # 三路并发都会走到这儿，裸 += 会漏记
             self.shrunk_count += 1
         return self.shrink(data)
+
+    def too_wide(self, data):
+        """全景图、长截图字节不大，长边却可能超过接口的像素上限，一样会被退回来。"""
+        try:
+            with Image.open(io.BytesIO(data)) as img:
+                return max(img.size) > self.API_MAX_SIDE
+        except Exception:
+            return False                    # 打不开就原样发，让接口自己表态
 
     def shrink(self, data):
         """缩到长边 1024 再降质量，够归类用了；压不动也照样发一次，让接口自己表态。"""
@@ -1112,6 +1180,14 @@ class AutoMonitorApp:
             return False
         self.dup_count += 1
         name = os.path.basename(file_path)
+        try:
+            same = os.path.samefile(file_path, twin)
+        except OSError:
+            same = False
+        if same:
+            # 换了条路径指到仓库里那一份自己：「逐字节一样」是当然的，删了就真没了
+            self.log(f"⚠️ {name} 就是仓库里的那一份，没动它")
+            return True
         if not self.identical(file_path, twin):
             self.log(f"⚠️ {name} 和仓库里那张同名同大小，内容却不是同一份，留在原地没动")
             return True
